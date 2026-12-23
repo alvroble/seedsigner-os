@@ -5,6 +5,7 @@
 #   * the list of boards, taken from the manifest
 #
 # Usage: resolve-release.sh <release tag> <output dir>
+# Env:   ALLOW_OS_BRANCH=true accepts a seedsigner-os branch when there is no tag
 # Prints key=value lines suitable for $GITHUB_OUTPUT on stdout, everything else on stderr.
 set -o errexit -o nounset -o pipefail
 
@@ -29,13 +30,19 @@ remote_commit() {
 app_commit="$(remote_commit "${app_repo}" "refs/tags/${TAG}")"
 [ -n "${app_commit}" ] || fail "No tag ${TAG} in ${app_repo}"
 
-# seedsigner-os is not tagged consistently: 0.8.8 and v0.8.7 are tags, 0.8.6 is only a branch.
+# Each app release is paired with a seedsigner-os release, but the tags are not consistent:
+# 0.8.8 and v0.8.7 are tags, 0.8.6 is only a branch. Branches move (the 0.8.8 branch is not at
+# the 0.8.8 tag), so by default wait for the tag instead of building from the wrong commit.
+os_refs=("refs/tags/${TAG}" "refs/tags/v${TAG}")
+if [ "${ALLOW_OS_BRANCH:-false}" = "true" ]; then
+  os_refs+=("refs/heads/${TAG}")
+fi
 os_commit=""
-for os_ref in "refs/tags/${TAG}" "refs/tags/v${TAG}" "refs/heads/${TAG}"; do
+for os_ref in "${os_refs[@]}"; do
   os_commit="$(remote_commit "${os_repo}" "${os_ref}")"
   [ -z "${os_commit}" ] || break
 done
-[ -n "${os_commit}" ] || fail "No tag or branch for ${TAG} in ${os_repo}"
+[ -n "${os_commit}" ] || fail "No ${TAG} release in ${os_repo} (tried ${os_refs[*]})"
 
 # Official manifest and its signature
 mkdir -p "${OUT_DIR}"
