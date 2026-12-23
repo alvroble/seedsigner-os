@@ -1,0 +1,204 @@
+name: Attest SeedSigner release
+
+# Rebuilds each official SeedSigner release from source, compares the result with the hashes
+# signed by the SeedSigner project, and publishes our hashes as a release of this repo.
+# If every image matches, a signed GitHub artifact attestation is issued as well.
+
+on:
+  schedule:
+    # GitHub cannot notify us of releases in a repo we don't own, so poll twice a day.
+    # Runs end after a few seconds if the latest release was already processed.
+    - cron: "17 5,17 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: SeedSigner release to rebuild, e.g. 0.8.8 (empty = latest)
+        required: false
+  pull_request:
+    # Full rebuild and comparison, without publishing anything
+    paths:
+      - ".github/workflows/attest-release.yml"
+      - ".github/scripts/**"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Explicit bash enables pipefail, the default shell does not
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  resolve:
+    name: find release
+    # The official repo publishes the releases, it does not need to attest itself
+    if: github.repository_owner != 'SeedSigner'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      app_commit: ${{ steps.resolve.outputs.app_commit }}
+      os_ref: ${{ steps.resolve.outputs.os_ref }}
+      os_commit: ${{ steps.resolve.outputs.os_commit }}
+      boards: ${{ steps.resolve.outputs.boards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check for a release we have not processed yet
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "${TAG}" ]; then
+            TAG="$(gh api repos/SeedSigner/seedsigner/releases/latest --jq .tag_name)"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+          # List instead of looking up a single release, so that an API error fails the job
+          # rather than being mistaken for "not published yet"
+          published="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[].tag_name')"
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && grep -Fxq "attestation-${TAG}" <<< "${published}"; then
+            echo "SeedSigner ${TAG} was already processed: attestation-${TAG}" | tee -a "${GITHUB_STEP_SUMMARY}"
+            echo "build=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "build=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Verify the official manifest and pin the sources
+        id: resolve
+        if: steps.check.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: .github/scripts/resolve-release.sh "${TAG}" official | tee -a "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.check.outputs.build == 'true'
+        with:
+          name: official-manifest
+          path: official/
+          if-no-files-found: error
+
+  build:
+    name: build ${{ matrix.board }}
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(needs.resolve.outputs.boards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: SeedSigner/seedsigner-os
+          ref: ${{ needs.resolve.outputs.os_commit }}
+          submodules: true
+          persist-credentials: false
+
+      # Same steps as docs/building.md. Deliberately without a build cache: the result should
+      # depend on nothing but the sources.
+      - name: Build
+        env:
+          DOCKER_DEFAULT_PLATFORM: linux/amd64
+          BOARD: ${{ matrix.board }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          docker compose build
+          docker compose run --rm build-images "--${BOARD}" "--app-branch=${TAG}"
+
+      - name: Check that the app was built from the pinned commit
+        env:
+          APP_COMMIT: ${{ needs.resolve.outputs.app_commit }}
+        run: |
+          built="$(jq -r .short_commit_hash opt/rootfs-overlay/opt/src/seedsigner/version.json)"
+          echo "built=${built} expected=${APP_COMMIT}"
+          [ "${#built}" -ge 7 ] && [[ "${APP_COMMIT}" == "${built}"* ]]
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.board }}
+          path: images/*.img
+          if-no-files-found: error
+
+  publish:
+    name: compare and publish
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: official-manifest
+          path: official
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: built
+          merge-multiple: true
+
+      - name: Compare with the official hashes
+        id: compare
+        env:
+          APP_COMMIT: ${{ needs.resolve.outputs.app_commit }}
+          OS_REF: ${{ needs.resolve.outputs.os_ref }}
+          OS_COMMIT: ${{ needs.resolve.outputs.os_commit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          .github/scripts/compare-hashes.sh built "official/seedsigner.${TAG}.sha256.txt" out | tee -a "${GITHUB_OUTPUT}"
+          cat out/report.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Attest
+        id: attest
+        if: github.event_name != 'pull_request' && steps.compare.outputs.result == 'match'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: built/*.img
+
+      # Mismatches are published too: they are worth knowing about, and it keeps the
+      # schedule from rebuilding the same release over and over.
+      - name: Publish the hashes
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.compare.outputs.result }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          files=(out/SHA256SUMS)
+          if [ "${RESULT}" = "match" ]; then
+            cp "${BUNDLE}" "out/seedsigner.${TAG}.sigstore.json"
+            files+=("out/seedsigner.${TAG}.sigstore.json")
+            title="SeedSigner ${TAG}: reproduced"
+            flags=()
+          else
+            title="SeedSigner ${TAG}: MISMATCH"
+            flags=(--prerelease)
+          fi
+          gh release create "attestation-${TAG}" "${files[@]}" \
+            --repo "${GITHUB_REPOSITORY}" --title "${title}" --notes-file out/report.md "${flags[@]}"
+
+      - name: Fail on mismatch
+        if: steps.compare.outputs.result != 'match'
+        run: |
+          echo "::error::The rebuilt images do not match the official SeedSigner ${TAG} release"
+          exit 1
