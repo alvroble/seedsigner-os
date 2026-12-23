@@ -52,7 +52,8 @@ curl -fsSL --retry 3 "https://raw.githubusercontent.com/SeedSigner/seedsigner/${
   | gpg --batch --quiet --import >&2
 # The last field of VALIDSIG is the primary key fingerprint
 gpg_status="$(gpg --batch --status-fd 1 --verify "${manifest}.sig" "${manifest}" 2>/dev/null)" \
-  && grep -Eq "^\[GNUPG:\] VALIDSIG .* ${release_key_fingerprint}$" <<< "${gpg_status}" \
+  || fail "The manifest signature is not valid"
+grep -Eq "^\[GNUPG:\] VALIDSIG .* ${release_key_fingerprint}$" <<< "${gpg_status}" \
   || fail "The manifest is not signed by the SeedSigner release key"
 echo "Manifest signature OK" >&2
 
