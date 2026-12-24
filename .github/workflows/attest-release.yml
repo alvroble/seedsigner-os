@@ -3,6 +3,9 @@ name: Attest SeedSigner release
 # Rebuilds each official SeedSigner release from source, compares the result with the hashes
 # signed by the SeedSigner project, and publishes our hashes as a release of this repo.
 # If every image matches, a signed GitHub artifact attestation is issued as well.
+#
+# To attest a tag before its official release, run it by hand with before_release. That is
+# published separately, so the comparison still happens once the release is out.
 
 on:
   schedule:
@@ -16,6 +19,10 @@ on:
         required: false
       allow_os_branch:
         description: Use the seedsigner-os branch if the release has no tag there (e.g. 0.8.6)
+        type: boolean
+        default: false
+      before_release:
+        description: Attest a tag that is not released yet, without comparing (requires the tag)
         type: boolean
         default: false
   pull_request:
@@ -50,6 +57,7 @@ jobs:
       os_ref: ${{ steps.resolve.outputs.os_ref }}
       os_commit: ${{ steps.resolve.outputs.os_commit }}
       boards: ${{ steps.resolve.outputs.boards }}
+      publish_as: ${{ steps.check.outputs.publish_as }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,32 +68,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          BEFORE_RELEASE: ${{ inputs.before_release }}
         run: |
+          publish_as="attestation"
+          suffix=""
+          if [ "${BEFORE_RELEASE}" = "true" ]; then
+            [ -n "${TAG}" ] || { echo "::error::before_release needs a tag"; exit 1; }
+            # Tags can move before a release, so a tag may be attested more than once
+            suffix="-run${GITHUB_RUN_NUMBER}"
+            publish_as="pre-attestation"
+          fi
           if [ -z "${TAG}" ]; then
             TAG="$(gh api repos/SeedSigner/seedsigner/releases/latest --jq .tag_name)"
           fi
+          publish_as+="-${TAG}${suffix}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "publish_as=${publish_as}" >> "${GITHUB_OUTPUT}"
 
           # List instead of looking up a single release, so that an API error fails the job
           # rather than being mistaken for "not published yet"
           published="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[].tag_name')"
-          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && grep -Fxq "attestation-${TAG}" <<< "${published}"; then
-            echo "SeedSigner ${TAG} was already processed: attestation-${TAG}" | tee -a "${GITHUB_STEP_SUMMARY}"
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] && grep -Fxq "${publish_as}" <<< "${published}"; then
+            echo "SeedSigner ${TAG} was already processed: ${publish_as}" | tee -a "${GITHUB_STEP_SUMMARY}"
             echo "build=false" >> "${GITHUB_OUTPUT}"
           else
             echo "build=true" >> "${GITHUB_OUTPUT}"
           fi
 
-      - name: Verify the official manifest and pin the sources
+      - name: Pin the sources and verify the official manifest
         id: resolve
         if: steps.check.outputs.build == 'true'
         env:
           TAG: ${{ steps.check.outputs.tag }}
           ALLOW_OS_BRANCH: ${{ inputs.allow_os_branch }}
+          BEFORE_RELEASE: ${{ inputs.before_release }}
         run: .github/scripts/resolve-release.sh "${TAG}" official | tee -a "${GITHUB_OUTPUT}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.check.outputs.build == 'true'
+        if: steps.check.outputs.build == 'true' && !inputs.before_release
         with:
           name: official-manifest
           path: official/
@@ -145,12 +165,14 @@ jobs:
       attestations: write # store the attestation
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
+      PUBLISH_AS: ${{ needs.resolve.outputs.publish_as }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !inputs.before_release }}
         with:
           name: official-manifest
           path: official
@@ -169,13 +191,14 @@ jobs:
           OS_COMMIT: ${{ needs.resolve.outputs.os_commit }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REPO: ${{ github.repository }}
+          MANIFEST: ${{ !inputs.before_release && format('official/seedsigner.{0}.sha256.txt', needs.resolve.outputs.tag) || '' }}
         run: |
-          .github/scripts/compare-hashes.sh built "official/seedsigner.${TAG}.sha256.txt" out | tee -a "${GITHUB_OUTPUT}"
+          .github/scripts/compare-hashes.sh built "${MANIFEST}" out | tee -a "${GITHUB_OUTPUT}"
           cat out/report.md >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Attest
         id: attest
-        if: github.event_name != 'pull_request' && steps.compare.outputs.result == 'match'
+        if: github.event_name != 'pull_request' && steps.compare.outputs.result != 'mismatch'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: built/*.img
@@ -190,20 +213,20 @@ jobs:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
           files=(out/SHA256SUMS)
-          if [ "${RESULT}" = "match" ]; then
+          if [ "${RESULT}" != "mismatch" ]; then
             cp "${BUNDLE}" "out/seedsigner.${TAG}.sigstore.json"
             files+=("out/seedsigner.${TAG}.sigstore.json")
-            title="SeedSigner ${TAG}: reproduced"
-            flags=()
-          else
-            title="SeedSigner ${TAG}: MISMATCH"
-            flags=(--prerelease)
           fi
-          gh release create "attestation-${TAG}" "${files[@]}" \
+          case "${RESULT}" in
+            match) title="SeedSigner ${TAG}: reproduced"; flags=() ;;
+            unreleased) title="SeedSigner ${TAG}: built before release, not compared"; flags=(--prerelease) ;;
+            *) title="SeedSigner ${TAG}: MISMATCH"; flags=(--prerelease) ;;
+          esac
+          gh release create "${PUBLISH_AS}" "${files[@]}" \
             --repo "${GITHUB_REPOSITORY}" --title "${title}" --notes-file out/report.md "${flags[@]}"
 
       - name: Fail on mismatch
-        if: steps.compare.outputs.result != 'match'
+        if: steps.compare.outputs.result == 'mismatch'
         run: |
           echo "::error::The rebuilt images do not match the official SeedSigner ${TAG} release"
           exit 1
